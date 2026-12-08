@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "his-player": {
+      "type": "stdio",
+      "command": "uv",
+      "args": [
+        "run",
+        "https://raw.githubusercontent.com/jushe/his-player-mcp/37cd088de5eb3aa9dcc5cebcc8b0fefbd26f7b55/his_player_mcp.py"
+      ],
+      "env": {
+        "HIS_WORKBUDDY_BASE_URL": "https://his.example",
+        "HIS_WORKBUDDY_PLAYER_TOKEN": "填写独立普通玩家的 Token"
+      },
+      "timeout": 120000
+    }
+  }
+}

@@ -2,7 +2,13 @@
 
 HIS 对战玩家是一个本地 stdio MCP 服务。它让 WorkBuddy 使用独立的普通玩家席位加入 HIS 联机大厅的双人或六人服务器房，并通过现有网页对战接口读取合法候选、提交行动。房主和其他玩家可以继续从网页参赛。
 
-## 在 WorkBuddy 中连接
+## 在 WorkBuddy 中安装 Skill
+
+从 [GitHub Releases](https://github.com/jushe/his-player-mcp/releases/latest) 下载 `his-player-skill-<版本>.zip`。在 WorkBuddy 的「技能」里选择「添加技能」→「上传技能」并导入 ZIP。然后在对话中说「安装 HIS MCP」，按 Skill 的指引完成本地连接配置。
+
+可在仓库中查看 [Skill 源码](his-player/SKILL.md) 和 [连接模板](his-player/templates/mcp.example.json)。
+
+## 手动配置 MCP
 
 1. 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)。安装后重新打开 WorkBuddy，使它能从 PATH 找到 uv。
 2. 在自己的 HIS 大厅注册独立的普通玩家，从网页的「我的 Token」取用该账号的 Token。
