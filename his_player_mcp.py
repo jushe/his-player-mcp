@@ -20,8 +20,8 @@ from pydantic import Field
 
 
 DIRECTORY = "/api/his/play"
-MCP_VERSION = "0.1.2"
-COMPATIBLE_SKILL_VERSIONS = ("0.1.2",)
+MCP_VERSION = "0.2.0"
+COMPATIBLE_SKILL_VERSIONS = ("0.2.0",)
 ROOM_ID = re.compile(r"lobby-[\w-]{1,120}", re.ASCII)
 WAITING = {"waiting_for_start", "waiting_for_turn"}
 JsonObject = dict[str, Any]
@@ -103,12 +103,12 @@ class HisPlayer:
         try:
             url = httpx.URL(base_url.strip())
         except httpx.InvalidURL:
-            raise PlayerError("HIS_WORKBUDDY_BASE_URL 必须是有效的大厅服务地址。") from None
+            raise PlayerError("HIS_MCP_BASE_URL 必须是有效的大厅服务地址。") from None
         if (url.scheme not in {"http", "https"} or not url.host or url.userinfo
                 or url.query or url.fragment):
-            raise PlayerError("HIS_WORKBUDDY_BASE_URL 需要 HTTP 或 HTTPS 服务地址，支持路径前缀。")
+            raise PlayerError("HIS_MCP_BASE_URL 需要 HTTP 或 HTTPS 服务地址，支持路径前缀。")
         if not player_token.strip():
-            raise PlayerError("请在 MCP 的本地环境变量 HIS_WORKBUDDY_PLAYER_TOKEN 中设置独立玩家 Token。")
+            raise PlayerError("请在 MCP 的本地环境变量 HIS_MCP_PLAYER_TOKEN 中设置独立玩家 Token。")
         self._http = httpx.AsyncClient(
             base_url=url, transport=transport, timeout=8, follow_redirects=False,
             trust_env=url.host not in {"localhost", "127.0.0.1", "::1"},
@@ -376,7 +376,7 @@ def create_server(player: HisPlayer):
 
 if __name__ == "__main__":
     try:
-        player = HisPlayer(os.getenv("HIS_WORKBUDDY_BASE_URL", ""), os.getenv("HIS_WORKBUDDY_PLAYER_TOKEN", ""))
+        player = HisPlayer(os.getenv("HIS_MCP_BASE_URL", ""), os.getenv("HIS_MCP_PLAYER_TOKEN", ""))
     except PlayerError as exc:
         raise SystemExit(str(exc)) from None
     create_server(player).run(transport="stdio")
