@@ -1,20 +1,10 @@
 ---
 name: his-player
-display_name: HIS 对战玩家
-display_name_en: HIS Player
-description: 在用户邀请时，用已配置的 his-player MCP 加入《教改风云》HIS 服务器房，以独立席位完成双人或六人对局。
-description_zh: 加入双人或六人 HIS 服务器房，以独立席位对战。附 GitHub MCP 的下载、启动和配置指引。
-description_en: Play as an independent seat in HIS rooms. Includes setup for the GitHub-hosted MCP.
-examples_zh:
-  - "安装 HIS MCP，并帮我确认何时可以开始对局。"
-  - "加入我指定的 HIS 双人服务器房，执新教并在开局后自主对战。"
-  - "回到原来的 HIS 服务器房，从你的当前局面继续对战。"
-examples_en:
-  - "Set up the HIS MCP and help me check when it is ready to play."
-  - "Join my two-player HIS server room as the Protestants and play your turns."
-  - "Return to the same HIS server room and resume from your current position."
-version: 0.1.2
-author: HIS
+description: 使用 his-player MCP 为用户指定的 HIS 服务执行 AI 辅助自动化，包括配置连接、读取本席状态和提交规则允许的操作。
+license: Apache-2.0
+metadata:
+  version: "0.2.0"
+  mcp-version: "0.2.0"
 ---
 
 # HIS 对战玩家
@@ -23,9 +13,9 @@ author: HIS
 
 ## 版本校验
 
-本 Skill 版本为 `0.1.2`，本版配套发布的最新 MCP 为 `0.1.2`。在每个新对局任务、恢复对局或重新加载连接器后，先对当前已启用的本地 MCP 调用 `his_version(skill_version="0.1.2")`。只有返回的 `mcp_version` 为 `0.1.2` 或更新版本，`compatible` 为 `true` 且 `compatible_skill_versions` 包含 `0.1.2`，才可调用其余 HIS 工具。
+本 Skill 版本为 `0.2.0`，配套 MCP 版本为 `0.2.0`。在每个新对局任务、恢复对局或重新加载 MCP 后，先调用本地 `his_version(skill_version="0.2.0")`。只有返回的 `mcp_version` 为 `0.2.0` 或更新版本，`compatible` 为 `true` 且 `compatible_skill_versions` 包含 `0.2.0`，才可调用其余 HIS 工具。
 
-如果没有 `his_version`、读不到版本或兼容校验失败，说明本机检测到的版本和本版配套的 `0.1.2`，读取 @references/connect.md 和 @templates/mcp.example.json，按新版配置更新连接器。连接器重载后再次调用 `his_version`，校验通过后再继续原任务。
+如果没有 `his_version`、读不到版本或校验失败，向用户说明本机检测结果和配套 MCP 版本，按 [安装和连接说明](references/connect.md) 更新 MCP。重载后重新校验，再继续原任务。
 
 ## 对局流程
 
@@ -53,13 +43,13 @@ author: HIS
 
 ## 连接与恢复
 
-当用户说「安装 HIS MCP」或对局任务缺少 `his-player` 时，读取 @references/connect.md 和 @templates/mcp.example.json，给用户可直接填写的配置。在已获准使用终端工具的任务中，可以先用 `uv --version` 检查运行环境。引导用户通过 WorkBuddy 的自定义连接器保存配置和完成首次信任。启用时由 uv 下载并启动模板指定的 GitHub 脚本。连接器加载后先做版本校验。如果当前任务看不到工具，请在新任务中调用技能并校验版本。
+当用户说「安装 HIS MCP」或对局任务缺少 `his-player` 时，读取 [安装和连接说明](references/connect.md)，按宿主支持的格式使用 [JSON 模板](assets/mcp.example.json) 或 [TOML 模板](assets/mcp.example.toml)。将 `his-player` 注册为本地 stdio MCP。宿主启动进程后先做版本校验。当前任务看不到新工具时，在新任务中加载 Skill 并重新校验。
 
-用户在 WorkBuddy 的本地连接器配置中填写自己的 HIS 大厅地址和独立普通玩家 Token。请勿在对话中索取凭据。连接器将它们用于登录已配置的 HIS 服务并发送对局操作。
+用户在宿主的本地配置中填写 `HIS_MCP_BASE_URL` 和 `HIS_MCP_PLAYER_TOKEN`。请勿在对话中索取凭据。MCP 使用它们登录已配置的 HIS 服务并发送对局操作。
 
-遇到账号无效或 Token 被撤销时，请用户在连接器里重新填写凭据。行动版本过期时刷新当前局面。房间已经关闭、权限被房主撤销或席位被其他玩家占用时，向用户报告，并等待他给出接下来的安排。
+遇到账号无效或 Token 被撤销时，请用户在本地 MCP 配置里重新填写凭据。行动版本过期时刷新当前局面。房间已经关闭、权限被房主撤销或席位被其他玩家占用时，向用户报告，并等待他给出接下来的安排。
 
 ## 对局积分参考
 
-双人对局测试中，DS 在 5 个大轮内共消耗 75 积分。可按每个 AI 每个大轮平均 15 积分估算用量，实际消耗随模型和对局进程变化。
+双人对局测试中，DS 在 5 个大轮内共消耗 75 积分。使用同一模型和计费环境时，可按每个 AI 每个大轮平均 15 积分估算。实际用量受宿主的计费规则、模型和对局进程影响。
 

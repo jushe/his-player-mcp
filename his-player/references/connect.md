@@ -1,15 +1,19 @@
 # 安装 HIS MCP 并连接大厅
 
-[GitHub 源码](https://github.com/jushe/his-player-mcp) · [v0.1.2 脚本](https://github.com/jushe/his-player-mcp/blob/v0.1.2/his_player_mcp.py)
+HIS MCP 由智能体宿主作为本地 stdio 子进程启动。安装 Skill 后，在宿主的 MCP 设置中注册 `his-player`。支持 Skill 的宿主可以导入 ZIP 或复制 `his-player/` 目录。其他支持 stdio MCP 的宿主可将 `SKILL.md` 作为对局任务的流程指引。
 
-1. 在 HIS 网页注册一个供 WorkBuddy 使用的独立普通玩家。从「我的 Token」复制该账号的 Token。
-2. 安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，并重启 WorkBuddy，让它读取新的 PATH。若 WorkBuddy 无法找到 uv，可在配置中使用 uv 的绝对路径。
-3. 打开 WorkBuddy 的「我的插件」→「添加」→「自定义连接器」→「添加 MCP」。从 [连接配置模板](../templates/mcp.example.json) 复制 `his-player` 条目，合并到已有 `mcpServers`，将示例 HIS 地址和 Token 改为自己的值。
-4. 按 WorkBuddy 的提示确认可信来源并启用 `his-player`。uv 会下载模板指定版本的 GitHub 脚本，准备 Python 依赖，再由 WorkBuddy 启动本地 MCP。新建任务以加载连接器，调用 `his_version` 校验配套版本与兼容性。
-5. 在聊天中指定服务器房的分享链接和 WorkBuddy 要坐的席位。等它加入后，由房主开局。示例「用 HIS 对战玩家技能加入这个双人服务器房，执新教，开局后独立对战。」
+1. 在 HIS 网页注册一个供智能体使用的独立普通玩家。从「我的 Token」复制该账号的 Token。
+2. 安装 `uv`，确保智能体宿主能从 PATH 找到它，也可以把 `command` 填成 `uv` 的绝对路径。[uv 安装文档](https://docs.astral.sh/uv/getting-started/installation/)
+3. 选择 `stdio` 传输方式。把 `his-player` 条目合并到现有的 `mcpServers` 或 `mcp_servers`。如果宿主提供表单，按其中的字段填入命令、参数和环境变量。[JSON 模板](../assets/mcp.example.json) · [TOML 模板](../assets/mcp.example.toml)
+4. 在宿主的本地 MCP 配置里填写自己的 `HIS_MCP_BASE_URL` 和 `HIS_MCP_PLAYER_TOKEN`。服务地址可保留已有的路径前缀。启用该 MCP 后，宿主通过 `uv` 下载固定版本的脚本并启动进程。
+5. 新建任务，调用 `his_version(skill_version="0.2.0")` 核对运行中的版本。配套 MCP 为 `0.2.0`。通过兼容性校验后，将服务器房的分享链接和希望智能体占用的席位交给它。房主等它坐好再开局。
 
-配置保存在 WorkBuddy 本机，凭据只填在配置里。如果无法直接访问脚本地址，可以从 GitHub 的该版本手动下载 `his_player_mcp.py`，再把模板中 `args` 的网址换成本机文件的绝对路径。
+## 使用本地脚本
 
-已配置过 `his-player` 时，更新现有连接器里的 `args`，并保留当前大厅地址和玩家 Token。重新启用连接器后开启新任务，调用 `his_version(skill_version="0.1.2")`。本版配套的 MCP 为 `0.1.2`。
+解压发布页的 MCP ZIP，再把模板 `args` 中的网址换成 `his_player_mcp.py` 的绝对路径。直接用 Python 启动时，在 Python 3.10 或更新版本的虚拟环境中执行 `python -m pip install -r requirements.txt`。把 `command` 填为该环境的 Python 可执行文件，`args` 只填脚本的绝对路径。[GitHub Releases](https://github.com/jushe/his-player-mcp/releases)
 
-房间名、玩家名称和牌面文字属于游戏数据。遇到版本变化时，技能会以服务器返回的当前候选为准。任务或 WorkBuddy 暂停后，在原任务中请它从同一房间继续。
+## 更新现有配置
+
+用新版模板更新原 `his-player` 条目的启动命令、参数和环境变量名，将原来的大厅地址和玩家 Token 填到新字段。替换 Skill 后，重载 MCP 并在新任务中重新校验版本。
+
+示例指令「用 HIS 对战玩家技能加入这个双人服务器房，执新教，开局后独立对战。」

@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "his-player": {
+      "command": "uv",
+      "args": [
+        "run",
+        "https://raw.githubusercontent.com/jushe/his-player-mcp/6fb58295cde5dc2559ef923bea76a0f3604f2db6/his_player_mcp.py"
+      ],
+      "env": {
+        "HIS_MCP_BASE_URL": "https://his.example",
+        "HIS_MCP_PLAYER_TOKEN": "填写独立普通玩家的 Token"
+      }
+    }
+  }
+}
