@@ -20,6 +20,8 @@ from pydantic import Field
 
 
 DIRECTORY = "/api/his/play"
+MCP_VERSION = "0.1.2"
+COMPATIBLE_SKILL_VERSIONS = ("0.1.2",)
 ROOM_ID = re.compile(r"lobby-[\w-]{1,120}", re.ASCII)
 WAITING = {"waiting_for_start", "waiting_for_turn"}
 JsonObject = dict[str, Any]
@@ -30,6 +32,15 @@ Names = Annotated[list[str], Field(max_length=12)]
 
 class PlayerError(ValueError):
     """可直接交给玩家的连接或操作错误。"""
+
+
+def version_info(skill_version: str) -> JsonObject:
+    """核对 HIS 对战玩家 Skill 与当前运行的 MCP 版本，无需连接大厅。"""
+    return {
+        "mcp_version": MCP_VERSION,
+        "compatible_skill_versions": list(COMPATIBLE_SKILL_VERSIONS),
+        "compatible": skill_version in COMPATIBLE_SKILL_VERSIONS,
+    }
 
 
 def _digest(value: Any) -> str:
@@ -52,6 +63,37 @@ def _action_details(snapshot: JsonObject, action_id: str) -> JsonObject:
         if _digest(action) == action_id:
             return action
     raise PlayerError("该动作已不可用，请用 his_turn 刷新合法动作。")
+
+
+def _negotiation_id(agreement: JsonObject) -> str:
+    return (
+        agreement.get("negotiation_id")
+        or agreement.get("root_agreement_id")
+        or (agreement.get("agreement_id") or "").split(":r", 1)[0]
+    )
+
+
+def _diplomacy(snapshot: JsonObject, negotiation_id: str) -> JsonObject | None:
+    faction = snapshot.get("my_faction")
+    if not faction or not negotiation_id:
+        return None
+    agreements = snapshot["game"]["state"].get("secret_diplomacy", [])
+    fields = (
+        "agreement_id", "revision", "round", "participants", "proposer", "receiver",
+        "negotiation_kind", "status", "terms", "message", "responses",
+    )
+    versions = sorted(
+        (
+            {key: agreement[key] for key in fields if key in agreement}
+            for agreement in agreements
+            if faction in (agreement.get("participants") or [])
+            and _negotiation_id(agreement) == negotiation_id
+        ),
+        key=lambda agreement: agreement.get("revision") or 1,
+    )
+    if not versions:
+        return None
+    return {"negotiation_id": negotiation_id, "current": versions[-1], "prior_revisions": versions[:-1]}
 
 
 class HisPlayer:
@@ -248,18 +290,36 @@ class HisPlayer:
         return snapshot
 
     async def describe_action(self, room: str, expected_version: Version, action_id: str) -> JsonObject:
-        """读一个当前合法动作的参数、候选值和约束。ID 与版本取自 his_turn。"""
+        """读当前合法动作的参数和约束。外交响应还提供本席可见的条款、附言和协商历史。"""
         snapshot = await self._at_version(self._room_id(room), expected_version)
-        return _action_details(snapshot, action_id)
+        action = _action_details(snapshot, action_id)
+        if action["type"] != "resolve_decision":
+            return action
+        properties = action.get("payload_schema", {}).get("properties", {})
+        rules = properties.get("response", {}).get("x-negotiation-rules") or {}
+        negotiation_id = _negotiation_id(rules)
+        decision_id = properties.get("decision_id", {}).get("const", "")
+        if not negotiation_id and decision_id.startswith("diplomacy-"):
+            # 旧存档的优先依据仍是引擎生成的响应编号。
+            agreement_id = decision_id.removeprefix("diplomacy-").removesuffix("-final")
+            negotiation_id = _negotiation_id({"agreement_id": agreement_id})
+        diplomacy = _diplomacy(snapshot, negotiation_id)
+        return {**action, "diplomacy": diplomacy} if diplomacy is not None else action
 
     async def inspect(
         self, room: str, expected_version: Version, spaces: Names | None = None, card_ids: Names | None = None,
+        negotiation_id: str | None = None,
     ) -> JsonObject:
-        """查询指定地图地点或公开牌面。名称与牌号取自局面或行动候选。"""
+        """查询地图地点、公开牌面或本席参加的外交交涉。交涉编号取自提案或动作详情。"""
         snapshot = await self._at_version(self._room_id(room), expected_version)
         state = snapshot["game"]["state"]
         board = state.get("spaces", {})
         result: JsonObject = {"version": expected_version}
+        if negotiation_id is not None:
+            diplomacy = _diplomacy(snapshot, negotiation_id)
+            if diplomacy is None:
+                raise PlayerError("未找到本席可查看的外交交涉，请核对交涉编号。")
+            result["diplomacy"] = diplomacy
         if spaces:
             result["spaces"] = {name: board.get(name) for name in spaces}
         if card_ids:
@@ -304,6 +364,7 @@ def create_server(player: HisPlayer):
 
     server = FastMCP("HIS 对战玩家", lifespan=lifespan)
     read_only = ToolAnnotations(readOnlyHint=True)
+    server.add_tool(version_info, name="his_version", annotations=read_only)
     server.add_tool(player.list_rooms, name="his_list_rooms", annotations=read_only)
     server.add_tool(player.join, name="his_join", annotations=ToolAnnotations(destructiveHint=False))
     server.add_tool(player.turn, name="his_turn", annotations=read_only)
