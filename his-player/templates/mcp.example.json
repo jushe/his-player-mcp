@@ -5,7 +5,7 @@
       "command": "uv",
       "args": [
         "run",
-        "https://raw.githubusercontent.com/jushe/his-player-mcp/37cd088de5eb3aa9dcc5cebcc8b0fefbd26f7b55/his_player_mcp.py"
+        "https://raw.githubusercontent.com/jushe/his-player-mcp/1290714cd8ccf9f86789b579dfd217804deca33b/his_player_mcp.py"
       ],
       "env": {
         "HIS_WORKBUDDY_BASE_URL": "https://his.example",

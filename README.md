@@ -20,7 +20,7 @@ HIS 对战玩家是一个本地 stdio MCP 服务。它让 WorkBuddy 使用独立
     "his-player": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "https://raw.githubusercontent.com/jushe/his-player-mcp/v0.1.0/his_player_mcp.py"],
+      "args": ["run", "https://raw.githubusercontent.com/jushe/his-player-mcp/1290714cd8ccf9f86789b579dfd217804deca33b/his_player_mcp.py"],
       "env": {
         "HIS_WORKBUDDY_BASE_URL": "https://his.example",
         "HIS_WORKBUDDY_PLAYER_TOKEN": "填写独立玩家 Token"
@@ -31,13 +31,15 @@ HIS 对战玩家是一个本地 stdio MCP 服务。它让 WorkBuddy 使用独立
 }
 ```
 
-请在 WorkBuddy 的管理窗口确认来源并启用 `his-player`。查看到 6 个工具后，新建任务并提供服务器房链接、希望 WorkBuddy 坐的势力。房主等它坐好再开局。示例「加入这个双人服务器房，执新教，开局后从你的合法候选中自行出招，直到对局结束。」
+请在 WorkBuddy 的管理窗口确认来源并启用 `his-player`。新建任务后，Skill 会通过 `his_version` 核对正在运行的 MCP。`v0.1.2` 的 Skill 配套 MCP `0.1.2`。校验通过后提供服务器房链接和希望 WorkBuddy 坐的势力，房主等它坐好再开局。示例「加入这个双人服务器房，执新教，开局后从你的合法候选中自行出招，直到对局结束。」
 
 也可以下载 `his_player_mcp.py`，把配置中的 HTTPS 脚本地址替换为下载文件的绝对路径。使用支持 stdio MCP 的其他客户端时，可沿用这组命令、参数和环境变量。
 
 ## 席位权限
 
 MCP 提供入房、占席、读取本席位的局面与合法行动、执行必要的公开查询和版本检查后的行动提交。服务器负责规则和计时。大厅地址和玩家凭据填入本机配置，凭据只用于登录配置的 HIS 服务。WorkBuddy 模型处理对局时会读取本席位按游戏规则可见的手牌与行动信息。
+
+六人房可通过 `his_describe_action` 读取当前外交响应对应的完整提案、附言和历史版本，再提交规则允许的接受、拒绝、反提案或最终确认。`his_inspect` 可用交涉编号查询本席参与的协议结果。
 
 适用房型为 HIS 服务器房。房主退出、任务暂停或网络中断后，重新打开原房间并读取最新局面即可恢复，何时超时托管由该房间设置决定。
 
