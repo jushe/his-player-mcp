@@ -12,16 +12,25 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Annotated, Any
 
 import httpx
 from pydantic import Field
+from pydantic_core import to_json
 
 
 DIRECTORY = "/api/his/play"
-MCP_VERSION = "0.2.0"
-COMPATIBLE_SKILL_VERSIONS = ("0.2.0",)
+MCP_VERSION = "0.3.0"
+COMPATIBLE_SKILL_VERSIONS = ("0.3.0",)
+TURN_LIMIT = 2_000
+REVIEW_LIMIT = 6_000
+TERM_LIMIT = 8_000
+RESULT_LIMIT = 15_000
 ROOM_ID = re.compile(r"lobby-[\w-]{1,120}", re.ASCII)
 WAITING = {"waiting_for_start", "waiting_for_turn"}
 JsonObject = dict[str, Any]
@@ -73,7 +82,7 @@ def _negotiation_id(agreement: JsonObject) -> str:
     )
 
 
-def _diplomacy(snapshot: JsonObject, negotiation_id: str) -> JsonObject | None:
+def _diplomacy(snapshot: JsonObject, negotiation_id: str, revision: int | None = None) -> JsonObject | None:
     faction = snapshot.get("my_faction")
     if not faction or not negotiation_id:
         return None
@@ -93,7 +102,151 @@ def _diplomacy(snapshot: JsonObject, negotiation_id: str) -> JsonObject | None:
     )
     if not versions:
         return None
-    return {"negotiation_id": negotiation_id, "current": versions[-1], "prior_revisions": versions[:-1]}
+    if revision is not None:
+        selected = next((v for v in versions if (v.get("revision") or 1) == revision), None)
+        if selected is None:
+            raise PlayerError("本席没有该版交涉记录。")
+        return {"negotiation_id": negotiation_id, "selected": selected}
+    return {"negotiation_id": negotiation_id, "current": versions[-1], "prior_revision_count": len(versions) - 1}
+
+
+def _term_branches(action: JsonObject) -> dict[str, JsonObject]:
+    properties = action.get("payload_schema", {}).get("properties", {})
+    if action["type"] == "resolve_decision":
+        response = properties.get("response", {})
+        rules = response.get("x-negotiation-rules", {})
+        if rules.get("final_confirmation") or rules.get("may_counter") is False:
+            return {}
+        properties = next((v["properties"] for v in response.get("oneOf", [])
+                           if v.get("properties", {}).get("option", {}).get("const") == "counter"), {})
+    elif action["type"] not in {"propose_diplomatic_agreement", "make_peace"}:
+        return {}
+    branches = properties.get("terms", {}).get("items", {}).get("oneOf", [])
+    return {v["properties"]["type"]["const"]: v for v in branches
+            if v.get("properties", {}).get("type", {}).get("const")}
+
+
+def _review_schema(schema: Any, types: list[str]) -> Any:
+    """生成阅读用副本。原始动作仍用于计算 action_id 和提交前复核。"""
+    if isinstance(schema, list):
+        return [_review_schema(item, types) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    result = {}
+    for key, value in schema.items():
+        if key in {"x-current-diplomatic-options", "x-current-round-proposal-history", "x-term-facts"}:
+            continue
+        if key == "terms" and isinstance(value, dict) and "oneOf" in value.get("items", {}):
+            result[key] = {**value, "items": {
+                "type": "object", "required": ["type"], "properties": {"type": {"enum": types}},
+                "x-details-tool": "his_diplomatic_term",
+            }}
+        else:
+            result[key] = _review_schema(value, types)
+    return result
+
+
+def _term_schema(value: Any, board: dict[str, Any]) -> Any:
+    """旧大厅在多个字段中重复整个地图。只合并与地图完全一致的枚举。"""
+    if isinstance(value, list):
+        return [_term_schema(item, board) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for key, item in value.items():
+        if (key == "enum" and board and isinstance(item, list) and len(item) == len(board)
+                and all(isinstance(name, str) for name in item) and set(item) == board.keys()):
+            result["x-location-source"] = "state.spaces"
+        else:
+            result[key] = _term_schema(item, board)
+    return result
+
+
+def _territories(options: JsonObject, sources: set[str], space: str | None,
+                 target: str | None) -> JsonObject:
+    """只传地点和接收方。用相同接收方分组，保留次要势力归还选项。"""
+    groups: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+    values = options.get("territory_transfer_options_by_controller") or {}
+    fallback = options.get("transferable_spaces_by_faction") or {}
+    result: JsonObject = {}
+    for owner in sorted(values.keys() | fallback.keys()):
+        if sources and owner not in sources:
+            continue
+        rows = values.get(owner) or fallback.get(owner, [])
+        entries = rows.items() if isinstance(rows, dict) else ((None, row) for row in rows)
+        for key, row in entries:
+            data = row if isinstance(row, dict) else {}
+            name = row if isinstance(row, str) else data.get("space") or data.get("name") or key
+            allowed = data.get("allowed_targets") or data.get("targets") or data.get("recipient_factions") or []
+            if not name or (space and name != space) or (target and allowed and target not in allowed):
+                continue
+            groups.setdefault((owner, tuple(allowed)), []).append(name)
+            if space and target and target in allowed:
+                # 旧大厅已提供逐目标数据，只取请求的那一个。
+                preview = data.get("dynamic_control_value_if_transferred_by_target", {}).get(target)
+                if preview:
+                    result["preview"] = preview
+    result["territories"] = [
+        {"from": owner, "allowed_targets": list(allowed), "spaces": names}
+        for (owner, allowed), names in groups.items()
+    ]
+    return result
+
+
+def _term_candidates(snapshot: JsonObject, action: JsonObject, term_type: str, source: str | None,
+                     target: str | None, space: str | None) -> JsonObject:
+    schema = action["payload_schema"]
+    options = schema.get("x-current-diplomatic-options", {})
+    response = schema.get("properties", {}).get("response", {})
+    parties = set(response.get("x-negotiation-rules", {}).get("participants") or [])
+    if source and parties and source not in parties:
+        raise PlayerError("请从本次交涉的参与方中选择提供方。")
+    sources = {source} if source else parties
+
+    def select(data: JsonObject, owners: set[str]) -> JsonObject:
+        return {key: value for key, value in data.items() if not owners or key in owners}
+
+    if term_type == "transfer_space":
+        result = _territories(options, sources, space, target)
+        preview = snapshot.get("diplomatic_transfer_preview") or {}
+        if (space and target and preview.get("space") == space and preview.get("controller_after") == target
+                and any(row["from"] == preview.get("controller_before") and target in row["allowed_targets"]
+                        for row in result["territories"])):
+            result["preview"] = preview
+        return result
+    if term_type == "transfer_mercenaries":
+        trade = options.get("mercenary_trade", {})
+        return {"source_spaces_by_faction": select(trade.get("source_spaces_by_faction", {}), sources),
+                "recipient_destinations_by_faction": select(
+                    trade.get("recipient_destinations_by_faction", {}), {target} if target else parties)}
+    if term_type == "return_leader":
+        return {"captured_leaders_by_captor": select(options.get("captured_leaders_by_captor", {}), sources)}
+    if term_type == "loan_fleets":
+        loan = options.get("fleet_loan", {})
+        result = {key: select(loan[key], sources) for key in (
+            "inventory_by_owner_by_faction", "controlled_fleets_by_faction", "loanable_naval_leaders_by_faction"
+        ) if key in loan}
+        if "borrower_selects_destination_after_acceptance" in loan:
+            result["borrower_selects_destination_after_acceptance"] = loan["borrower_selects_destination_after_acceptance"]
+        return result
+    return {}
+
+
+def _size(result: JsonObject) -> int:
+    # FastMCP 将结构化结果再以缩进 JSON 写入 TextContent。
+    return len(to_json(result, indent=2).decode("utf-8"))
+
+
+@dataclass(frozen=True)
+class _PageSet:
+    expires: float
+    room_id: str | None
+    version: int | None
+    faction: str | None
+    action_id: str | None
+    limit: int
+    summary: JsonObject
+    data: str | list[JsonObject]
 
 
 class HisPlayer:
@@ -117,10 +270,81 @@ class HisPlayer:
         self._login_lock = asyncio.Lock()
         self._session = 0
         self._metadata: JsonObject | None = None
+        self._pages: OrderedDict[str, _PageSet] = OrderedDict()
 
     async def close(self) -> None:
         """关闭本地连接。"""
+        self._pages.clear()
         await self._http.aclose()
+
+    def _bounded(self, result: JsonObject, limit: int = RESULT_LIMIT, *,
+                 room_id: str | None = None, snapshot: JsonObject | None = None,
+                 action_id: str | None = None) -> JsonObject:
+        if _size(result) <= limit:
+            return result
+        # 仅在当前玩家进程短暂保存超限回执。读下一页不再提交命令或重新加入房间。
+        now = time.monotonic()
+        while self._pages and (len(self._pages) >= 8 or next(iter(self._pages.values())).expires <= now):
+            self._pages.popitem(last=False)
+        key = secrets.token_urlsafe(18)
+        snapshot = snapshot or {}
+        version = (snapshot.get("game") or {}).get("version")
+        summary = {k: result[k] for k in ("status", "version", "my_faction", "accepted", "command_id", "idempotent_replay")
+                   if k in result and len(str(result[k])) < 120}
+        if action_id:
+            summary["action_id"] = action_id
+        # 候选清单尽量按完整动作分页。单条超长文本以可拼回原值的 JSON 片段传输。
+        actions = result.get("actions")
+        base = {**result, "actions": []}
+        if (actions and _size(base) < limit - 300
+                and all(_size({**base, "actions": [item]}) < limit - 200 for item in actions)):
+            summary, data = base, actions
+        else:
+            data = to_json(result).decode("utf-8")
+        self._pages[key] = _PageSet(now + 300, room_id, version, snapshot.get("my_faction"),
+                                    action_id, limit, summary, data)
+        return self._page(key, 0)
+
+    def _page(self, key: str, offset: int) -> JsonObject:
+        entry = self._pages[key]
+        data, limit = entry.data, entry.limit
+        if offset < 0 or offset >= len(data):
+            raise PlayerError("分页位置无效。")
+        field = "actions" if isinstance(data, list) else "json_fragment"
+
+        def part(end: int) -> JsonObject:
+            return {**entry.summary, "partial": True, "offset": offset, field: data[offset:end],
+                    "next_cursor": f"{key}.{end}" if end < len(data) else None}
+
+        low, high = offset, min(offset + limit, len(data))
+        while low < high:
+            middle = (low + high + 1) // 2
+            if _size(part(middle)) <= limit:
+                low = middle
+            else:
+                high = middle - 1
+        if low == offset:
+            raise PlayerError("单条记录超出分页限制，请缩小查询范围。")
+        return part(low)
+
+    async def read_page(self, cursor: str) -> JsonObject:
+        """只读下一页。按顺序合并 actions，或拼接 json_fragment 后解析，再依据完整内容行动。"""
+        key, _, position = cursor.partition(".")
+        entry = self._pages.get(key)
+        if not entry or entry.expires <= time.monotonic():
+            self._pages.pop(key, None)
+            raise PlayerError("分页已失效，请刷新只读信息，勿重复提交命令。")
+        if not re.fullmatch(r"[0-9]{1,12}", position):
+            raise PlayerError("分页位置无效。")
+        if entry.room_id and entry.version is not None:
+            snapshot = await self._at_version(entry.room_id, entry.version)
+            if snapshot.get("my_faction") != entry.faction:
+                raise PlayerError("当前席位已变化，请刷新。")
+            if entry.action_id:
+                _action_details(snapshot, entry.action_id)
+        if self._pages.get(key) is not entry or entry.expires <= time.monotonic():
+            raise PlayerError("分页已失效，请刷新只读信息。")
+        return self._page(key, int(position))
 
     def _room_id(self, room: str) -> str:
         value = room.strip()
@@ -154,6 +378,8 @@ class HisPlayer:
         if not response.is_success:
             detail = body.get("detail") if isinstance(body, dict) else None
             message = detail.get("message") if isinstance(detail, dict) else detail
+            if isinstance(message, str) and len(message) > 1000:
+                message = message[:1000] + "…（错误详情过长，请刷新当前动作。）"
             raise PlayerError(message if isinstance(message, str) else f"HIS 请求失败（HTTP {response.status_code}）。")
         if not isinstance(body, dict) or not body:
             raise PlayerError("HIS 返回了无法读取的响应，请检查大厅地址或服务版本。")
@@ -188,7 +414,8 @@ class HisPlayer:
     async def list_rooms(self) -> JsonObject:
         """列出可见的 HIS 服务器房、势力席位以及当前是否开局。"""
         result = await self._request("GET", f"{DIRECTORY}/lobbies")
-        return {"rooms": [_room_summary(room) for room in result["lobbies"] if room.get("hosting_mode") == "server"]}
+        return self._bounded({"rooms": [_room_summary(room) for room in result["lobbies"]
+                                        if room.get("hosting_mode") == "server"]})
 
     async def join(self, room: str, faction: str | None = None) -> JsonObject:
         """用房间分享链接或 ID 加入服务器房。提供大厅返回的势力 ID 时预占该席。"""
@@ -202,7 +429,7 @@ class HisPlayer:
         if faction and own_faction != faction:
             result = await self._request("POST", f"{self._path(room_id)}/claim", json={"faction": faction})
             lobby, own_faction = result["lobby"], faction
-        return {"room": _room_summary(lobby), "my_faction": own_faction}
+        return self._bounded({"room": _room_summary(lobby), "my_faction": own_faction})
 
     async def _game(self, room_id: str) -> JsonObject:
         return await self._request("GET", f"{self._path(room_id)}/game")
@@ -252,7 +479,7 @@ class HisPlayer:
             )
         if status == "finished":
             view["winner"] = state.get("winner")
-        return view
+        return self._bounded(view, TURN_LIMIT, room_id=room_id, snapshot=snapshot)
 
     async def _watch(self, room_id: str) -> JsonObject:
         # 复用网页的 SSE 更新信号，只在状态变动后重新读取这个席位的玩家投影。
@@ -283,40 +510,74 @@ class HisPlayer:
                 return await self._turn_view(room_id)
         return view
 
-    async def _at_version(self, room_id: str, expected_version: int) -> JsonObject:
-        snapshot = await self._game(room_id)
+    async def _at_version(self, room_id: str, expected_version: int, *,
+                          preview: dict[str, str] | None = None) -> JsonObject:
+        snapshot = (await self._request("GET", f"{self._path(room_id)}/game", params=preview)
+                    if preview else await self._game(room_id))
         if (snapshot.get("game") or {}).get("version") != expected_version:
             raise PlayerError("盘面版本已变化，请重新调用 his_turn 获取当前候选。")
         return snapshot
 
     async def describe_action(self, room: str, expected_version: Version, action_id: str) -> JsonObject:
-        """读当前合法动作的参数和约束。外交响应还提供本席可见的条款、附言和协商历史。"""
-        snapshot = await self._at_version(self._room_id(room), expected_version)
+        """读当前合法动作。外交仅返回本版协议与条款类型，起草时用 his_diplomatic_term。"""
+        room_id = self._room_id(room)
+        snapshot = await self._at_version(room_id, expected_version)
         action = _action_details(snapshot, action_id)
-        if action["type"] != "resolve_decision":
-            return action
         properties = action.get("payload_schema", {}).get("properties", {})
         rules = properties.get("response", {}).get("x-negotiation-rules") or {}
         negotiation_id = _negotiation_id(rules)
         decision_id = properties.get("decision_id", {}).get("const", "")
-        if not negotiation_id and decision_id.startswith("diplomacy-"):
+        if not negotiation_id and isinstance(decision_id, str) and decision_id.startswith("diplomacy-"):
             # 旧存档的优先依据仍是引擎生成的响应编号。
             agreement_id = decision_id.removeprefix("diplomacy-").removesuffix("-final")
             negotiation_id = _negotiation_id({"agreement_id": agreement_id})
-        diplomacy = _diplomacy(snapshot, negotiation_id)
-        return {**action, "diplomacy": diplomacy} if diplomacy is not None else action
+        limit = RESULT_LIMIT
+        if (action["type"] in {"propose_diplomatic_agreement", "make_peace"}
+                or (action["type"] == "resolve_decision" and (rules or negotiation_id))):
+            limit = REVIEW_LIMIT
+            types = list(_term_branches(action))
+            action = {**action, "payload_schema": _review_schema(action["payload_schema"], types),
+                      "term_types": types}
+            diplomacy = _diplomacy(snapshot, negotiation_id)
+            if diplomacy is not None:
+                action["diplomacy"] = diplomacy
+        return self._bounded(action, limit, room_id=room_id, snapshot=snapshot, action_id=action_id)
+
+    async def diplomatic_term(
+        self, room: str, expected_version: Version, action_id: str, term_type: str,
+        source: str | None = None, target: str | None = None, space: str | None = None,
+    ) -> JsonObject:
+        """取一个可提条款的字段与候选。source 为提供方，target 为接收方。指定转让地点及接收方可预览收益。"""
+        room_id = self._room_id(room)
+        preview = ({"transfer_space": space, "transfer_target": target}
+                   if term_type == "transfer_space" and space and target else None)
+        snapshot = await self._at_version(room_id, expected_version, preview=preview)
+        action = _action_details(snapshot, action_id)
+        branch = _term_branches(action).get(term_type)
+        if branch is None:
+            raise PlayerError("当前动作不允许提出该条款，请核对 his_describe_action 的 term_types。")
+        board = snapshot["game"]["state"].get("spaces", {})
+        result = {
+            "version": expected_version, "action_id": action_id, "term_type": term_type,
+            "schema": _term_schema(branch, board),
+            "candidates": _term_candidates(snapshot, action, term_type, source, target, space),
+        }
+        return self._bounded(result, TERM_LIMIT, room_id=room_id, snapshot=snapshot, action_id=action_id)
 
     async def inspect(
         self, room: str, expected_version: Version, spaces: Names | None = None, card_ids: Names | None = None,
-        negotiation_id: str | None = None,
+        negotiation_id: str | None = None, revision: Version | None = None,
     ) -> JsonObject:
-        """查询地图地点、公开牌面或本席参加的外交交涉。交涉编号取自提案或动作详情。"""
-        snapshot = await self._at_version(self._room_id(room), expected_version)
+        """查询地点、牌面或本席参加的交涉。默认只读当前协议，指定 revision 读取该版。"""
+        if revision is not None and not negotiation_id:
+            raise PlayerError("查询历史版本需要交涉编号。")
+        room_id = self._room_id(room)
+        snapshot = await self._at_version(room_id, expected_version)
         state = snapshot["game"]["state"]
         board = state.get("spaces", {})
         result: JsonObject = {"version": expected_version}
         if negotiation_id is not None:
-            diplomacy = _diplomacy(snapshot, negotiation_id)
+            diplomacy = _diplomacy(snapshot, negotiation_id, revision)
             if diplomacy is None:
                 raise PlayerError("未找到本席可查看的外交交涉，请核对交涉编号。")
             result["diplomacy"] = diplomacy
@@ -333,7 +594,8 @@ class HisPlayer:
             result["cards"] = {
                 card_id: ({**cards.get(card_id, {}), **references.get(card_id, {})} or None) for card_id in card_ids
             }
-        return result
+        return self._bounded(result, REVIEW_LIMIT if negotiation_id else RESULT_LIMIT,
+                             room_id=room_id, snapshot=snapshot)
 
     async def submit(self, room: str, expected_version: Version, action_id: str, payload: JsonObject) -> JsonObject:
         """为当前席位提交一个合法动作。payload 必须符合 his_describe_action 返回的参数定义。"""
@@ -343,11 +605,11 @@ class HisPlayer:
         command = {"expected_version": expected_version, "type": action["type"], "payload": payload}
         command["command_id"] = "mcp-" + _digest([room_id, snapshot["my_faction"], action_id, command])
         result = await self._request("POST", f"{self._path(room_id)}/commands", json=command)
-        return {
+        return self._bounded({
             "accepted": result["accepted"], "version": result["version"], "command_id": result["command_id"],
             "idempotent_replay": result.get("idempotent_replay", False), "error": result.get("error"),
             "events": [event["type"] for event in result.get("events", [])],
-        }
+        })
 
 
 def create_server(player: HisPlayer):
@@ -369,6 +631,8 @@ def create_server(player: HisPlayer):
     server.add_tool(player.join, name="his_join", annotations=ToolAnnotations(destructiveHint=False))
     server.add_tool(player.turn, name="his_turn", annotations=read_only)
     server.add_tool(player.describe_action, name="his_describe_action", annotations=read_only)
+    server.add_tool(player.diplomatic_term, name="his_diplomatic_term", annotations=read_only)
+    server.add_tool(player.read_page, name="his_read_page", annotations=read_only)
     server.add_tool(player.inspect, name="his_inspect", annotations=read_only)
     server.add_tool(player.submit, name="his_submit")
     return server
