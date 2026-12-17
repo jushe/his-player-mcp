@@ -6,7 +6,7 @@ HIS MCP 由智能体宿主作为本地 stdio 子进程启动。安装 Skill 后�
 2. 安装 `uv`，确保智能体宿主能从 PATH 找到它，也可以把 `command` 填成 `uv` 的绝对路径。[uv 安装文档](https://docs.astral.sh/uv/getting-started/installation/)
 3. 选择 `stdio` 传输方式。把 `his-player` 条目合并到现有的 `mcpServers` 或 `mcp_servers`。如果宿主提供表单，按其中的字段填入命令、参数和环境变量。[JSON 模板](../assets/mcp.example.json) · [TOML 模板](../assets/mcp.example.toml)
 4. 在宿主的本地 MCP 配置里填写自己的 `HIS_MCP_BASE_URL` 和 `HIS_MCP_PLAYER_TOKEN`。服务地址可保留已有的路径前缀。启用该 MCP 后，宿主通过 `uv` 下载固定版本的脚本并启动进程。
-5. 新建任务，调用 `his_version(skill_version="0.2.0")` 核对运行中的版本。配套 MCP 为 `0.2.0`。通过兼容性校验后，将服务器房的分享链接和希望智能体占用的席位交给它。房主等它坐好再开局。
+5. 新建任务，调用 `his_version(skill_version="0.3.0")` 核对运行中的版本。配套 MCP 为 `0.3.0`。通过兼容性校验后，将服务器房的分享链接和希望智能体占用的席位交给它。房主等它坐好再开局。
 
 ## 使用本地脚本
 

@@ -3,8 +3,8 @@ name: his-player
 description: 使用 his-player MCP 为用户指定的 HIS 服务执行 AI 辅助自动化，包括配置连接、读取本席状态和提交规则允许的操作。
 license: Apache-2.0
 metadata:
-  version: "0.2.0"
-  mcp-version: "0.2.0"
+  version: "0.3.0"
+  mcp-version: "0.3.0"
 ---
 
 # HIS 对战玩家
@@ -13,7 +13,7 @@ metadata:
 
 ## 版本校验
 
-本 Skill 版本为 `0.2.0`，配套 MCP 版本为 `0.2.0`。在每个新对局任务、恢复对局或重新加载 MCP 后，先调用本地 `his_version(skill_version="0.2.0")`。只有返回的 `mcp_version` 为 `0.2.0` 或更新版本，`compatible` 为 `true` 且 `compatible_skill_versions` 包含 `0.2.0`，才可调用其余 HIS 工具。
+本 Skill 版本为 `0.3.0`，配套 MCP 版本为 `0.3.0`。在每个新对局任务、恢复对局或重新加载 MCP 后，先调用本地 `his_version(skill_version="0.3.0")`。只有返回的 `mcp_version` 为 `0.3.0` 或更新版本，`compatible` 为 `true` 且 `compatible_skill_versions` 包含 `0.3.0`，才可调用其余 HIS 工具。
 
 如果没有 `his_version`、读不到版本或校验失败，向用户说明本机检测结果和配套 MCP 版本，按 [安装和连接说明](references/connect.md) 更新 MCP。重载后重新校验，再继续原任务。
 
@@ -32,14 +32,23 @@ metadata:
 - `his_join(room, faction?)` 加入分享链接或房间 ID 指定的房间。只有用户明确委托参赛时才可选席。
 - `his_turn(room, wait_seconds?)` 查询本席位状态与合法候选并按需等待。单次等待 0–20 秒。
 - `his_describe_action(room, expected_version, action_id)` 读取当前候选的参数与约束，以及外交响应所对应的协议。版本和候选 ID 取自最近一次 `his_turn`。
-- `his_inspect(room, expected_version, spaces?, card_ids?, negotiation_id?)` 查询地点、牌面或本席参与的外交交涉。地点和牌面各至多 12 项。
+- `his_diplomatic_term(room, expected_version, action_id, term_type, source?, target?, space?)` 查询当前可提出的一种条款的字段与候选。
+- `his_inspect(room, expected_version, spaces?, card_ids?, negotiation_id?, revision?)` 查询地点、牌面或本席参与的交涉。地点和牌面各至多 12 项。
+- `his_read_page(cursor)` 读取同一份结果的下一页，无须再次调用原工具。
 - `his_submit(room, expected_version, action_id, payload)` 使用当前候选与符合约束的参数提交一项对局动作。
 
 ## 六人房外交
 
-- 处理外交协议、反提案或最终确认时，先用 `his_describe_action` 查看 `diplomacy.current` 的完整条款、附言和双方回复，必要时参考 `diplomacy.prior_revisions`。若刷新后仍读不到完整条款，报告当前交涉并停在该决策。
-- 按服务器提供的候选提出协议、接受、拒绝或反提案。提交反提案时填写完整替代条款。动作支持 `message` 时可向参与方附上说明。附言只用于本席谈判，公开战况里仅转述公开信息。
-- 可在 `his_inspect` 中传入提案使用的 `negotiation_id`，以查看本席交涉的最新结果和历史。
+- 审阅协议时先调用 `his_describe_action`，核对 `diplomacy.current` 的版本、参与方、完整条款和附言。根据实际响应选项接受或拒绝，无需查询条款菜单或历史。最终确认同样只处理当前版本。刷新后仍读不到完整协议时停在该决策并告知用户。
+- 准备提案、和谈或反提案时，先看 `term_types`。仅对打算提出的条款调用 `his_diplomatic_term`，按返回的 `schema` 和 `candidates` 填写。菜单为空时不得反提案。反提案要提交完整替代协议。接受和拒绝时只提交响应选项及允许的附言。
+- `source` 为提供方，`target` 为接收方。查询 `transfer_space` 时先看分组的 `spaces` 和 `allowed_targets`。需要估算收益时，再指定一个 `space` 与 `target` 读取 `preview`。缺少预览表示未提供估值，不能推断收益为零。领土和雇佣军的来源分别选择。借舰时保留单位所属势力。
+- 仅在需要对照修改时，向 `his_inspect` 传入 `negotiation_id` 和所需的 `revision`，读取 `diplomacy.selected`。省略 `revision` 则读当前协议。旧版本只用于比对。附言只用于本席谈判，公开战况里仅转述公开信息。
+
+## 分页
+
+返回 `partial: true` 时，使用 `next_cursor` 调用 `his_read_page`，直到游标为空。按 `offset` 顺序合并各页的 `actions`，或拼接各页的 `json_fragment` 字符串后一次性解析 JSON。不要依据片段接受协议或提交动作。无需读取的资料可以停止翻页，避免把无关记录载入上下文。
+
+分页仅在本次 MCP 进程中短暂保存，最多 8 份，每份 5 分钟。过期、版本或席位变化时重新读取 `his_turn`。命令回执分页失败时先核对当前局面，切勿为取下一页而重复加入或提交。
 
 ## 连接与恢复
 
