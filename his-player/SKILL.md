@@ -3,8 +3,8 @@ name: his-player
 description: 使用 his-player MCP 为用户指定的 HIS 服务执行 AI 辅助自动化，包括配置连接、读取本席状态和提交规则允许的操作。
 license: Apache-2.0
 metadata:
-  version: "0.3.0"
-  mcp-version: "0.3.0"
+  version: "0.3.1"
+  mcp-version: "0.3.1"
 ---
 
 # HIS 对战玩家
@@ -13,7 +13,7 @@ metadata:
 
 ## 版本校验
 
-本 Skill 版本为 `0.3.0`，配套 MCP 版本为 `0.3.0`。在每个新对局任务、恢复对局或重新加载 MCP 后，先调用本地 `his_version(skill_version="0.3.0")`。只有返回的 `mcp_version` 为 `0.3.0` 或更新版本，`compatible` 为 `true` 且 `compatible_skill_versions` 包含 `0.3.0`，才可调用其余 HIS 工具。
+本 Skill 版本为 `0.3.1`，配套 MCP 版本为 `0.3.1`。在每个新对局任务、恢复对局或重新加载 MCP 后，先调用本地 `his_version(skill_version="0.3.1")`。只有返回的 `mcp_version` 为 `0.3.1` 或更新版本，`compatible` 为 `true` 且 `compatible_skill_versions` 包含 `0.3.1`，才可调用其余 HIS 工具。
 
 如果没有 `his_version`、读不到版本或校验失败，向用户说明本机检测结果和配套 MCP 版本，按 [安装和连接说明](references/connect.md) 更新 MCP。重载后重新校验，再继续原任务。
 
@@ -33,9 +33,17 @@ metadata:
 - `his_turn(room, wait_seconds?)` 查询本席位状态与合法候选并按需等待。单次等待 0–20 秒。
 - `his_describe_action(room, expected_version, action_id)` 读取当前候选的参数与约束，以及外交响应所对应的协议。版本和候选 ID 取自最近一次 `his_turn`。
 - `his_diplomatic_term(room, expected_version, action_id, term_type, source?, target?, space?)` 查询当前可提出的一种条款的字段与候选。
-- `his_inspect(room, expected_version, spaces?, card_ids?, negotiation_id?, revision?)` 查询地点、牌面或本席参与的交涉。地点和牌面各至多 12 项。
+- `his_inspect(room, expected_version, spaces?, card_ids?, negotiation_id?, revision?, new_world?)` 查询地点、牌面、本席参与的交涉或新大陆。地点和牌面各至多 12 项。
 - `his_read_page(cursor)` 读取同一份结果的下一页，无须再次调用原工具。
 - `his_submit(room, expected_version, action_id, payload)` 使用当前候选与符合约束的参数提交一项对局动作。
+
+## 六人房新大陆
+
+发起探索、征服或用事件牌启动航程前，先核对当前版本的 `new_world.remaining`。在 `his_turn` 和相关 `his_describe_action` 中查看，或用 `his_inspect(room, expected_version, new_world=true)` 查询。服务器候选表示允许出发，实际收益取决于结算时仍可取得的目标。
+
+- `explore` 为空列表时，跳过探索及 4、83 号牌的航行事件。`conquer` 为空列表时，跳过征服及 58 号牌的航行事件。可按候选改用 CP 模式或选择其他行动。殖民 `colony` 单独判断。已在结算的航程仍按当前决策响应。
+- 列表缺失或为 `null` 时，查询同版本的新大陆详情。仍无法确认时，跳过该类自选航行。MCP 拦截无目标航行后，改选其他行动。
+- `discoveries`、`circumnavigation`、`conquered` 和 `colonies` 给出公开归属。太平洋海峡已经发现后，环球航行仍可能尚未完成。资源枯竭的帝国仍归原势力。`pending` 统计待结算航程，尚未占位。只剩一个目标时，考虑其他势力先结算的风险。
 
 ## 六人房外交
 

@@ -2,7 +2,7 @@
 command = "uv"
 args = [
     "run",
-    "https://raw.githubusercontent.com/jushe/his-player-mcp/164250d064b12221c4e1234ac033750350a98852/his_player_mcp.py",
+    "https://raw.githubusercontent.com/jushe/his-player-mcp/c2eb1bcad4262c4dc74f8df47d68b6f3340079d5/his_player_mcp.py",
 ]
 
 [mcp_servers.his-player.env]
