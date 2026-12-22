@@ -111,8 +111,8 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
             result = await self.call("read_page", limit, cursor=result["next_cursor"])
 
     async def test_real_sdk_keeps_review_small_and_id_authoritative(self):
-        self.assertTrue(version_info("0.3.0")["compatible"])
-        self.assertFalse(version_info("0.2.0")["compatible"])
+        self.assertTrue(version_info("0.3.1")["compatible"])
+        self.assertFalse(version_info("0.3.0")["compatible"])
         self.assertGreater(_size(self.action), 250_000)
         before = copy.deepcopy(self.action)
         turn = await self.call("turn", 2000, room=ROOM, wait_seconds=0)
@@ -227,6 +227,107 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
                                                 "payload_schema": {"enum": ["😀" * 40000]}}
         page = await self.call("describe_action", **self.args())
         self.assertEqual(await self.assemble(page), self.action)
+
+    def full_world(self):
+        self.action.clear()
+        self.action.update(type="new_world_action", title="新世界行动", payload_schema={
+            "properties": {"action": {"enum": ["colony", "explore", "conquer"]}},
+        })
+        world = {
+            "discoveries": {key: {"faction": "england", "round": 3} for key in
+                            ("st_lawrence", "great_lakes", "mississippi", "amazon", "pacific_strait")},
+            "circumnavigation": {"faction": "england", "vp": 3, "round": 4},
+            "conquered": {key: {"faction": "habsburg", "status": "depleted" if key == "maya" else "active"}
+                          for key in ("maya", "aztec", "inca")},
+            "colonies": {"france": [{"status": "established", "name": "甲", "marker_id": "内部"},
+                                    {"status": "eliminated"}, {"status": "underway", "name": "乙"}]},
+            "explorations": {"england": [{"status": "discovery"}, {"status": "underway"}]},
+            "conquests": {"france": [{"status": "no_conquest"}]},
+            "wealth_log": [{"private": "无关记录" * 1000}],
+        }
+        self.data["game"]["state"]["new_world"] = world
+        return world
+
+    async def test_world_turn_and_inspection_show_claims_not_history(self):
+        self.full_world()
+        before = copy.deepcopy(self.action)
+        turn = await self.call("turn", 2000, room=ROOM, wait_seconds=0)
+        self.assertEqual(turn["new_world"]["remaining"], {"explore": [], "conquer": []})
+        self.assertEqual(turn["actions"][0]["action_id"], self.args()["action_id"])
+        details = await self.call("describe_action", **self.args())
+        summary = details["new_world"]
+        result = await self.call("inspect", room=ROOM, expected_version=5, new_world=True)
+        self.assertEqual(summary, result["new_world"])
+        self.assertEqual(summary["remaining"], turn["new_world"]["remaining"])
+        self.assertEqual(summary["discoveries"]["amazon"]["faction"], "england")
+        self.assertEqual(summary["circumnavigation"]["vp"], 3)
+        self.assertEqual(summary["conquered"]["maya"], {"faction": "habsburg", "status": "depleted"})
+        self.assertEqual(summary["pending"], {"explore": {"england": 1}, "conquer": {}})
+        self.assertEqual([x["name"] for x in summary["colonies"]["france"]], ["甲", "乙"])
+        self.assertNotIn("marker_id", str(summary))
+        self.assertNotIn("wealth_log", summary)
+        self.assertNotIn("new_world", await self.call("inspect", room=ROOM, expected_version=5))
+        self.assertEqual(before, self.action)
+        with self.assertRaises(PlayerError):
+            await self.player.inspect(ROOM, 4, new_world=True)
+
+    async def test_full_world_rejects_voyages_before_post_but_permits_colony(self):
+        self.full_world()
+        for action in ("explore", "conquer"):
+            with self.assertRaises(PlayerError):
+                await self.player.submit(**self.args(), payload={"action": action})
+        self.assertEqual(self.commands, [])
+        await self.call("submit", **self.args(), payload={"action": "colony"})
+        self.assertEqual([c["payload"] for c in self.commands], [{"action": "colony"}])
+
+    async def test_globe_and_empires_are_independent_and_pending_does_not_claim(self):
+        world = self.full_world()
+        world["circumnavigation"] = None
+        turn = await self.call("turn", 2000, room=ROOM, wait_seconds=0)
+        self.assertEqual(turn["new_world"]["remaining"], {"explore": ["circumnavigation"], "conquer": []})
+        await self.call("submit", **self.args(), payload={"action": "explore"})
+        world["circumnavigation"] = {"faction": "france"}
+        del world["conquered"]["inca"]
+        del world["discoveries"]["pacific_strait"]
+        turn = await self.call("turn", 2000, room=ROOM, wait_seconds=0)
+        self.assertEqual(turn["new_world"]["remaining"], {"explore": [], "conquer": ["inca"]})
+        await self.call("submit", **self.args(), payload={"action": "conquer"})
+        with self.assertRaises(PlayerError):
+            await self.player.submit(**self.args(), payload={"action": "explore"})
+        del world["discoveries"]["amazon"]
+        view = await self.call("inspect", room=ROOM, expected_version=5, new_world=True)
+        self.assertEqual(view["new_world"]["remaining"]["explore"], ["amazon"])
+
+    async def test_voyage_events_only_block_event_mode_for_exhausted_category(self):
+        world = self.full_world()
+        self.action.update(type="play_card", payload_schema={
+            "properties": {"card_id": {"enum": ["4", "58", "83", "51"]}},
+        })
+        details = await self.call("describe_action", **self.args())
+        self.assertEqual(details["new_world"]["remaining"], {"explore": [], "conquer": []})
+        for card in ("4", "58", "83"):
+            with self.assertRaises(PlayerError):
+                await self.player.submit(**self.args(), payload={"card_id": card, "mode": "event"})
+        self.assertEqual(self.commands, [])
+        await self.call("submit", **self.args(), payload={"card_id": "4", "mode": "cp"})
+        await self.call("submit", **self.args(), payload={"card_id": "51", "mode": "event"})
+        del world["conquered"]["aztec"]
+        await self.call("submit", **self.args(), payload={"card_id": "58", "mode": "event"})
+        with self.assertRaises(PlayerError):
+            await self.player.submit(**self.args(), payload={"card_id": "83"})
+        self.assertEqual(len(self.commands), 3)
+
+    async def test_missing_world_is_unknown_and_does_not_interfere_with_decisions(self):
+        result = await self.call("inspect", room=ROOM, expected_version=5, new_world=True)
+        self.assertEqual(result["new_world"]["remaining"], {"explore": None, "conquer": None})
+        self.assertNotIn("new_world", await self.call("turn", 2000, room=ROOM, wait_seconds=0))
+        world = self.full_world()
+        del world["circumnavigation"]
+        turn = await self.call("turn", 2000, room=ROOM, wait_seconds=0)
+        self.assertEqual(turn["new_world"]["remaining"], {"explore": None, "conquer": []})
+        self.action.update(type="resolve_decision", payload_schema={"x-new-world-exploration-choice-facts": {}})
+        await self.call("submit", **self.args(), payload={"decision_id": "example", "response": {"option": "amazon"}})
+        self.assertEqual(len(self.commands), 1)
 
     async def test_submit_checks_original_and_reading_receipt_never_posts_again(self):
         args = self.args()

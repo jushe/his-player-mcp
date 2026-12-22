@@ -25,14 +25,17 @@ from pydantic_core import to_json
 
 
 DIRECTORY = "/api/his/play"
-MCP_VERSION = "0.3.0"
-COMPATIBLE_SKILL_VERSIONS = ("0.3.0",)
+MCP_VERSION = "0.3.1"
+COMPATIBLE_SKILL_VERSIONS = ("0.3.1",)
 TURN_LIMIT = 2_000
 REVIEW_LIMIT = 6_000
 TERM_LIMIT = 8_000
 RESULT_LIMIT = 15_000
 ROOM_ID = re.compile(r"lobby-[\w-]{1,120}", re.ASCII)
 WAITING = {"waiting_for_start", "waiting_for_turn"}
+DISCOVERIES = ("st_lawrence", "great_lakes", "mississippi", "amazon")
+EMPIRES = ("maya", "aztec", "inca")
+VOYAGE_EVENTS = {"4": "explore", "83": "explore", "58": "conquer"}
 JsonObject = dict[str, Any]
 Version = Annotated[int, Field(ge=1)]
 WaitSeconds = Annotated[int, Field(ge=0, le=20)]
@@ -72,6 +75,76 @@ def _action_details(snapshot: JsonObject, action_id: str) -> JsonObject:
         if _digest(action) == action_id:
             return action
     raise PlayerError("该动作已不可用，请用 his_turn 刷新合法动作。")
+
+
+def _world_action(action: JsonObject) -> bool:
+    schema = action.get("payload_schema") or {}
+    if action["type"] == "new_world_action" or "x-new-world-exploration-choice-facts" in schema:
+        return True
+    if action["type"] != "play_card":
+        return False
+    cards = schema.get("properties", {}).get("card_id", {})
+    return any(card in VOYAGE_EVENTS for card in cards.get("enum", [cards.get("const")]))
+
+
+def _remaining(world: JsonObject) -> JsonObject:
+    """只根据已结算的公开成果列出目标。缺少整项投影时保留未知。"""
+    discoveries, conquered = world.get("discoveries"), world.get("conquered")
+    explore = conquer = None
+    if isinstance(discoveries, dict) and "circumnavigation" in world:
+        explore = [site for site in DISCOVERIES if site not in discoveries]
+        # 太平洋海峡是首次尝试环球航行的奖励，不能独立选择。
+        if world["circumnavigation"] is None:
+            explore.append("circumnavigation")
+    if isinstance(conquered, dict):
+        # 枯竭只影响后续收益，不释放帝国。
+        conquer = [site for site in EMPIRES if site not in conquered]
+    return {"explore": explore, "conquer": conquer}
+
+
+def _world_view(world: JsonObject) -> JsonObject:
+    """仅投影公开归属、殖民地和待结算航程，不复制历史或人物池。"""
+    def claim(row: JsonObject) -> JsonObject:
+        return {key: row[key] for key in ("name", "faction", "round", "vp", "status") if key in row}
+
+    view: JsonObject = {"remaining": _remaining(world)}
+    for key in ("discoveries", "conquered"):
+        if isinstance(world.get(key), dict):
+            view[key] = {site: claim(row) for site, row in world[key].items()}
+    if "circumnavigation" in world:
+        globe = world["circumnavigation"]
+        view["circumnavigation"] = claim(globe) if globe is not None else None
+    if isinstance(world.get("colonies"), dict):
+        view["colonies"] = {
+            owner: [claim(row) for row in rows if row.get("status") in ("underway", "established")]
+            for owner, rows in world["colonies"].items()
+        }
+    pending = {}
+    in_progress = {"underway", "assigned", "resolving", "awaiting_choice"}
+    for kind, field in (("explore", "explorations"), ("conquer", "conquests")):
+        if not isinstance(world.get(field), dict):
+            continue
+        pending[kind] = {}
+        for owner, rows in world[field].items():
+            count = sum(row.get("status") in in_progress for row in rows)
+            if count:
+                pending[kind][owner] = count
+    if pending:
+        view["pending"] = pending
+    return view
+
+
+def _check_voyage(action: JsonObject, payload: JsonObject, state: JsonObject) -> None:
+    """只检查新发起的航程，不干预殖民、卡牌换 CP 或已经开始的结算。"""
+    if action["type"] == "new_world_action":
+        kind = str(payload.get("action", "")).strip()
+    elif action["type"] == "play_card" and payload.get("mode", "event") == "event":
+        kind = VOYAGE_EVENTS.get(str(payload.get("card_id", "")).strip())
+    else:
+        return
+    if kind in ("explore", "conquer") and _remaining(state.get("new_world") or {})[kind] == []:
+        label = "探索" if kind == "explore" else "征服"
+        raise PlayerError(f"新大陆已无{label}目标，MCP 未提交本次航行。请改选其他行动或将牌用作 CP。")
 
 
 def _negotiation_id(agreement: JsonObject) -> str:
@@ -477,6 +550,8 @@ class HisPlayer:
                 diplomatic_hand=state.get("diplomatic_cards", {}).get("hand_details", []),
                 deadline_at=runtime.get("deadline_at") or seat.get("deadline_at"),
             )
+            if any(_world_action(action) for action in snapshot["actions"]):
+                view["new_world"] = {"remaining": _remaining(state.get("new_world") or {})}
         if status == "finished":
             view["winner"] = state.get("winner")
         return self._bounded(view, TURN_LIMIT, room_id=room_id, snapshot=snapshot)
@@ -500,7 +575,7 @@ class HisPlayer:
         return await self._turn_view(room_id)
 
     async def turn(self, room: str, wait_seconds: WaitSeconds = 15) -> JsonObject:
-        """读取本席位的待执行动作。等待时监听房间更新，至多等待指定秒数。"""
+        """读取本席位的待执行动作及相关新大陆目标。等待时监听房间更新。"""
         room_id = self._room_id(room)
         view = await self._turn_view(room_id)
         if wait_seconds and view["status"] in WAITING:
@@ -519,10 +594,12 @@ class HisPlayer:
         return snapshot
 
     async def describe_action(self, room: str, expected_version: Version, action_id: str) -> JsonObject:
-        """读当前合法动作。外交仅返回本版协议与条款类型，起草时用 his_diplomatic_term。"""
+        """读动作约束。航行前核对 new_world.remaining，空列表表示该类无目标。外交起草用 his_diplomatic_term。"""
         room_id = self._room_id(room)
         snapshot = await self._at_version(room_id, expected_version)
         action = _action_details(snapshot, action_id)
+        if _world_action(action):
+            action = {**action, "new_world": _world_view(snapshot["game"]["state"].get("new_world") or {})}
         properties = action.get("payload_schema", {}).get("properties", {})
         rules = properties.get("response", {}).get("x-negotiation-rules") or {}
         negotiation_id = _negotiation_id(rules)
@@ -566,9 +643,9 @@ class HisPlayer:
 
     async def inspect(
         self, room: str, expected_version: Version, spaces: Names | None = None, card_ids: Names | None = None,
-        negotiation_id: str | None = None, revision: Version | None = None,
+        negotiation_id: str | None = None, revision: Version | None = None, new_world: bool = False,
     ) -> JsonObject:
-        """查询地点、牌面或本席参加的交涉。默认只读当前协议，指定 revision 读取该版。"""
+        """查询地点、牌面、本席交涉或新大陆。new_world=true 返回归属和剩余目标，空列表表示已满，null 表示未知。"""
         if revision is not None and not negotiation_id:
             raise PlayerError("查询历史版本需要交涉编号。")
         room_id = self._room_id(room)
@@ -576,6 +653,8 @@ class HisPlayer:
         state = snapshot["game"]["state"]
         board = state.get("spaces", {})
         result: JsonObject = {"version": expected_version}
+        if new_world:
+            result["new_world"] = _world_view(state.get("new_world") or {})
         if negotiation_id is not None:
             diplomacy = _diplomacy(snapshot, negotiation_id, revision)
             if diplomacy is None:
@@ -598,10 +677,11 @@ class HisPlayer:
                              room_id=room_id, snapshot=snapshot)
 
     async def submit(self, room: str, expected_version: Version, action_id: str, payload: JsonObject) -> JsonObject:
-        """为当前席位提交一个合法动作。payload 必须符合 his_describe_action 返回的参数定义。"""
+        """按 his_describe_action 的参数提交当前动作。MCP 会拦截已无目标的探索或征服。"""
         room_id = self._room_id(room)
         snapshot = await self._at_version(room_id, expected_version)
         action = _action_details(snapshot, action_id)
+        _check_voyage(action, payload, snapshot["game"]["state"])
         command = {"expected_version": expected_version, "type": action["type"], "payload": payload}
         command["command_id"] = "mcp-" + _digest([room_id, snapshot["my_faction"], action_id, command])
         result = await self._request("POST", f"{self._path(room_id)}/commands", json=command)
